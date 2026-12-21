@@ -1,0 +1,13 @@
+{
+  "name": "r2-enhanced-manager-ts",
+  "version": "1.0.0",
+  "private": true,
+  "description": "R2 增强管理的 TypeScript 源码工程；编译产物输出到原项目 public/js，部署侧零构建",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  }
+}
