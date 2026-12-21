@@ -11,7 +11,7 @@
     "noEmitOnError": true,
     "removeComments": false,
     "newLine": "lf",
-    "outDir": "D:/Source_Code/JavaScript/R2增强管理/public/js",
+    "outDir": "public/js",
     "rootDir": "src"
   },
   "include": ["src/**/*.ts"]

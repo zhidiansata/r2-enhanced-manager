@@ -2,12 +2,17 @@
   "name": "r2-enhanced-manager-ts",
   "version": "1.0.0",
   "private": true,
-  "description": "R2 增强管理的 TypeScript 源码工程；编译产物输出到原项目 public/js，部署侧零构建",
+  "description": "R2 增强管理 - TypeScript 主体工程，自包含可部署",
   "scripts": {
+    "build": "tsc && node tools/build.js",
     "typecheck": "tsc --noEmit",
-    "build": "tsc"
+    "test": "node --test --test-timeout=15000 --test-force-exit --experimental-test-isolation=none tests/sigv4.test.js tests/s3-integration.test.js tests/browser-smoke.test.js tests/diagnose.test.js tests/upload-signature.test.js",
+    "dev": "npx wrangler pages dev public --port 8788",
+    "deploy": "npx wrangler pages deploy public"
   },
   "devDependencies": {
-    "typescript": "^5.7.2"
+    "typescript": "^5.7.2",
+    "jsdom": "^30.0.1",
+    "xhr2": "^0.2.1"
   }
 }

@@ -1,6 +1,9 @@
 # npm 安装的依赖（typescript 等），体积大且可复现，不进版本库
 node_modules/
 
+# 编译产物：tsc 从 src/*.ts 生成，npm run build 可随时重建，不进版本库
+public/js/
+
 # 系统/编辑器杂文件
 .DS_Store
 Thumbs.db
