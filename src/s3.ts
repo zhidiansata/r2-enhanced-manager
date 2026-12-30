@@ -58,14 +58,11 @@
     return 32 * 1024 * 1024;
   }
 
-  function safeDecode(str) {
-    try { return decodeURIComponent(str); } catch (e) { return str; }
-  }
-
   /**
    * 按 S3 规范编码 object key：
-   *  - 先解码为原始字符串（容忍调用方已部分编码的输入）
-   *  - 再按 '/' 分段逐段编码，保留路径分隔符
+   *  - 入参一律视为原始 key，不再预先 decodeURIComponent
+   *    （否则真实文件名 `a%20b.txt` 会被解码成 `a b.txt`，与另一个文件撞 key）
+   *  - 按 '/' 分段逐段编码，保留路径分隔符
    *  - 其余字符全部百分号编码（含中文、空格、() 等）
    */
   var _encCache = new Map(); // key -> encoded（纯函数结果，LRU 500 足够覆盖活跃目录）
@@ -73,8 +70,7 @@
     if (!key) return '';
     var hit = _encCache.get(key);
     if (hit !== undefined) return hit;
-    var raw = safeDecode(String(key));
-    var result = raw.split('/').map(function (seg) {
+    var result = String(key).split('/').map(function (seg) {
       return SigV4.uriEncode(seg, true);
     }).join('/');
     if (_encCache.size > 500) _encCache.delete(_encCache.keys().next().value);
@@ -281,6 +277,9 @@
     // （曾导致视频分片上传全部失败）；上传卡死由分片重试机制兜底。
     var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
     var timeoutTimer = null;
+    var clearTimer = function () {
+      if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
+    };
     var outerAborted = false; // 外部主动取消（区别于内部超时）：错误码用 Aborted，便于上层"静默退出、不重试"
     if (controller) {
       init.signal = controller.signal;
@@ -296,7 +295,7 @@
     try {
       response = await fetch(url, init);
     } catch (err) {
-      if (timeoutTimer) clearTimeout(timeoutTimer);
+      clearTimer();
       // 个别环境（如 jsdom + Node fetch 混用）里 AbortSignal 来自不同 realm，
       // fetch 会直接拒绝 signal 参数——此时去掉 signal 原样重发（请求尚未发出，无副作用）
       if (controller && err && /AbortSignal/i.test(String(err.message))) {
@@ -310,9 +309,7 @@
         throw err;
       }
     }
-    // 响应头已到达：解除计时，之后的 body 下载/读取不限时
-    if (timeoutTimer) clearTimeout(timeoutTimer);
-    var res = {
+    var res: any = {
       status: response.status,
       ok: response.ok,
       response: response,
@@ -324,6 +321,7 @@
     if (!res.ok) {
       var text = '';
       try { text = await response.text(); } catch (e) { /* ignore */ }
+      clearTimer();
       var msg = 'HTTP ' + response.status;
       var code = (text.match(/<Code>([\s\S]*?)<\/Code>/) || [])[1];
       var name = (text.match(/<Message>([\s\S]*?)<\/Message>/) || [])[1];
@@ -331,6 +329,25 @@
       if (name) msg += ' · ' + name;
       throw S3Error(msg, response.status, text, code);
     }
+    // GET 的响应体（列表 XML / 对象内容）在 request 返回后才读取：超时保留到读取完成，
+    // 防止「响应头到达后 body 卡死」永久 pending。其余方法没有后续 body 读取，到此解除计时。
+    if (method !== 'GET') clearTimer();
+    var readBody = function (kind) {
+      return response[kind]().then(function (v) {
+        clearTimer();
+        return v;
+      }, function (err) {
+        clearTimer();
+        if (err && err.name === 'AbortError') {
+          throw outerAborted
+            ? S3Error('请求已取消', 0, '', 'Aborted')
+            : S3Error('请求超时：读取响应内容超时，请检查网络后重试', 0, '', 'Timeout');
+        }
+        throw err;
+      });
+    };
+    res.text = function () { return readBody('text'); };
+    res.blob = function () { return readBody('blob'); };
     return res;
   };
 
@@ -362,7 +379,7 @@
     url += '&' + params.join('&');
 
     var res = await this.request('GET', url, null, null, null, { signal: opts.signal });
-    var xml = await res.response.text();
+    var xml = await res.text();
     var page = parseListing(xml);
     // 站内保留目录 _meta/ 对所有业务场景不可见（容量记录等自维护文件存放处）：
     // 在 list 出口统一过滤，文件列表/容量统计/文件夹索引/搜索全部自动干净，
@@ -407,7 +424,7 @@
       if (keyMarker) url += '&key-marker=' + SigV4.uriEncode(keyMarker, true);
       if (uploadIdMarker) url += '&upload-id-marker=' + SigV4.uriEncode(uploadIdMarker, true);
       var res = await this.request('GET', url, null, null, null, { signal: opts.signal });
-      var xml = await res.response.text();
+      var xml = await res.text();
       var pick = function (block, tag) {
         var mm = block.match(new RegExp('<' + tag + '>([\\s\\S]*?)</' + tag + '>'));
         return mm ? xmlUnescape(mm[1]) : null;
@@ -440,7 +457,7 @@
       var url = this.objURL(key) + '?uploadId=' + SigV4.uriEncode(uploadId, true) + '&max-parts=1000';
       if (marker) url += '&part-number-marker=' + encodeURIComponent(marker);
       var res = await this.request('GET', url, null, null, null, { signal: opts.signal });
-      var xml = await res.response.text();
+      var xml = await res.text();
       var m, re = /<Part>([\s\S]*?)<\/Part>/g;
       while ((m = re.exec(xml)) !== null) {
         var num = (m[1].match(/<PartNumber>([\s\S]*?)<\/PartNumber>/) || [])[1];
@@ -499,8 +516,10 @@
           for (var p = 0; p < parts.length; p++) sum += Number(parts[p].size) || 0;
           partBytes += sum;
         } catch (err) {
-          if (err && (err.status === 0 || err.code === 'AccessDenied' || err.code === 'Timeout' ||
-              err.code === 'Aborted' || err.name === 'AbortError')) {
+          // 只忽略「上传已不存在」这类并发合并/中止导致的预期 404；
+          // 权限、网络、5xx 等任何其他失败都必须让整体 reject，避免返回偏小的假容量
+          var gone = err && (err.status === 404 || err.code === 'NoSuchUpload');
+          if (!gone) {
             firstError = firstError || err;
             return;
           }
@@ -543,7 +562,7 @@
   S3Client.prototype.get = async function (key) {
     var res = await this.request('GET', this.objURL(key), null, null, null, { cache: false });
     return {
-      blob: await res.response.blob(),
+      blob: await res.blob(),
       name: key,
       metadata: res.metadata,
       status: res.status,
@@ -558,7 +577,7 @@
    */
   S3Client.prototype.presignedGetUrl = async function (key, opts) {
     opts = opts || {};
-    var rawName = safeDecode(String(key)).split('/').pop() || 'download';
+    var rawName = String(key).split('/').pop() || 'download';
     // filename 提供纯 ASCII 兜底，filename* 承载中文等非 ASCII 文件名
     var asciiFallback = rawName.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_');
     var disposition = 'attachment; filename="' + asciiFallback + '"; filename*=UTF-8\'\'' + encodeURIComponent(rawName);
@@ -678,7 +697,7 @@
       // 1. 创建分片上传（对象元数据在这一步写入）
       var createHeaders = buildUploadHeaders(extra);
       var createRes = await this.request('POST', this.objURL(key) + '?uploads', createHeaders, createHeaders, null);
-      var createXml = await createRes.response.text();
+      var createXml = await createRes.text();
       var idMatch = createXml.match(/<UploadId>([\s\S]*?)<\/UploadId>/);
       uploadId = idMatch ? xmlUnescape(idMatch[1]) : null;
       if (!uploadId) throw S3Error('创建分片上传失败：响应中缺少 UploadId', createRes.status, createXml, null);
@@ -734,7 +753,7 @@
         }).join('') + '</CompleteMultipartUpload>';
       var finishHeaders = { 'content-type': 'application/xml' };
       var finishRes = await this.request('POST', this.objURL(key) + '?uploadId=' + SigV4.uriEncode(uploadId, true), finishHeaders, finishHeaders, completeXml);
-      var finishText = await finishRes.response.text();
+      var finishText = await finishRes.text();
       if (!/<CompleteMultipartUploadResult>/.test(finishText)) {
         throw S3Error('合并分片失败：' + finishText.slice(0, 200), finishRes.status, finishText, null);
       }

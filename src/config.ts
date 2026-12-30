@@ -140,6 +140,16 @@
     setActiveId(id);
   }
 
+  /** 是否为带有效主机的 http(s) URL（拒绝 `https://` 这类只有协议头的半截地址） */
+  function isHttpUrl(v: string): boolean {
+    try {
+      var u = new URL(v);
+      return (u.protocol === 'https:' || u.protocol === 'http:') && !!u.hostname;
+    } catch (e) {
+      return false;
+    }
+  }
+
   /**
    * 校验配置完整性与格式。
    * 返回 { ok: boolean, errors: { field: message } }
@@ -154,9 +164,11 @@
       }
       if (!v) return;
       if (f.key === 'endpoint') {
-        if (!/^https?:\/\//i.test(v)) errors[f.key] = '需以 https:// 开头';
+        if (!isHttpUrl(v)) errors[f.key] = '需以 https:// 开头并包含有效域名';
       } else if (f.key === 'publicUrl' || f.key === 'customDomain') {
-        if (!/^https?:\/\//i.test(v)) errors[f.key] = '需以 https:// 开头';
+        if (!isHttpUrl(v)) errors[f.key] = '需以 https:// 开头并包含有效域名';
+      } else if (f.key === 'capacityGB') {
+        if (!/^\d+(\.\d+)?$/.test(v) || !(Number(v) > 0)) errors[f.key] = '需为大于 0 的数字（单位 GB）';
       } else if (f.key === 'bucket') {
         // S3 桶名规范：3-63 字符、字符集受限、不能以点/连字符开头结尾、不能是 IP 形式
         if (/[^A-Za-z0-9._-]/.test(v)) errors[f.key] = '仅允许字母、数字、._-';

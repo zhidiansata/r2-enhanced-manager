@@ -6,7 +6,7 @@
   "scripts": {
     "build": "tsc && node tools/build.js",
     "typecheck": "tsc --noEmit",
-    "test": "node --test --test-timeout=15000 --test-force-exit --experimental-test-isolation=none tests/sigv4.test.js tests/s3-integration.test.js tests/browser-smoke.test.js tests/diagnose.test.js tests/upload-signature.test.js",
+    "test": "node --test --test-timeout=15000 --test-force-exit --experimental-test-isolation=none tests/sigv4.test.js tests/s3-integration.test.js tests/browser-smoke.test.js tests/app-ui.test.js tests/diagnose.test.js tests/upload-signature.test.js",
     "dev": "npx wrangler pages dev public --port 8788",
     "deploy": "npx wrangler pages deploy public"
   },

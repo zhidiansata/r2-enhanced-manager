@@ -129,15 +129,7 @@
           按下面这段配置（<code>AllowedOrigins</code> 和 <code>AllowedHeaders</code> 都已用 <code>*</code> 放行所有来源和请求头，
           <strong>直接照抄即可</strong>；若只想允许自己的站点，把 <code>AllowedOrigins</code> 的 <code>*</code> 换成当前站点域名
           <span id="originHere">（当前站点域名）</span>，<strong>不要带结尾斜杠</strong>）：
-          <pre class="cors-json">[
-  {
-    "AllowedOrigins": ["*"],
-    "AllowedMethods": ["GET", "HEAD", "PUT", "POST", "DELETE"],
-    "AllowedHeaders": ["*"],
-    "ExposeHeaders": ["ETag"],
-    "MaxAgeSeconds": 3600
-  }
-]</pre>
+          <pre class="cors-json" id="corsExample"></pre>
         <p class="hint" style="margin-top:8px">其中 <code>ExposeHeaders: ["ETag"]</code> 用于大文件分片上传（浏览器需要读到每个分片的 ETag 才能合并；缺失时自动降级为整包上传）。</p>
         </div>
 

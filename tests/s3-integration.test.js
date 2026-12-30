@@ -27,8 +27,10 @@ test('S3 客户端端到端：上传 / 列举 / HEAD / 下载 / 复制 / 建目�
     assert.strictEqual(enc('photo (1).png'), 'photo%20%281%29.png');
     assert.strictEqual(enc('中文 文件'), '%E4%B8%AD%E6%96%87%20%E6%96%87%E4%BB%B6');
     assert.strictEqual(enc('100%'), '100%25');
-    // 已编码输入应幂等（不产生双重编码）
-    assert.strictEqual(enc('%E4%B8%AD%E6%96%87'), '%E4%B8%AD%E6%96%87');
+    // 入参是原始 key：字面量 %20 必须编码成 %2520，不能和空格文件名撞成同一个 key
+    assert.strictEqual(enc('a%20b.txt'), 'a%2520b.txt');
+    assert.strictEqual(enc('a b.txt'), 'a%20b.txt');
+    assert.notStrictEqual(enc('a%20b.txt'), enc('a b.txt'));
   });
 
   // ---------- 上传 ----------
@@ -418,6 +420,45 @@ test('usageStats：完整对象与未完成分片一并计入真实用量', asyn
     const after = await s3.usageStats();
     assert.strictEqual(after.partBytes, 0);
     assert.strictEqual(after.total, 3500);
+  });
+
+  await t.test('ListParts 非 404 错误必须让 usageStats reject（不能吞成偏小容量）', async () => {
+    const createRes = await s3.request('POST', s3.objURL('err.bin') + '?uploads', null, null, null);
+    const uploadId = (await createRes.response.text()).match(/<UploadId>([\s\S]*?)<\/UploadId>/)[1];
+    const origListParts = s3.listParts;
+    s3.listParts = async () => {
+      const err = new Error('HTTP 500 · InternalError');
+      err.status = 500;
+      err.code = 'InternalError';
+      throw err;
+    };
+    try {
+      await assert.rejects(() => s3.usageStats(), /HTTP 500/);
+    } finally {
+      s3.listParts = origListParts;
+      await s3.request('DELETE', s3.objURL('err.bin') + '?uploadId=' + uploadId, null, null, null);
+    }
+  });
+
+  await t.test('ListParts 404（分片上传已被合并/中止）按 0 跳过', async () => {
+    const createRes = await s3.request('POST', s3.objURL('gone.bin') + '?uploads', null, null, null);
+    const uploadId = (await createRes.response.text()).match(/<UploadId>([\s\S]*?)<\/UploadId>/)[1];
+    const origListParts = s3.listParts;
+    s3.listParts = async () => {
+      const err = new Error('HTTP 404 · NoSuchUpload');
+      err.status = 404;
+      err.code = 'NoSuchUpload';
+      throw err;
+    };
+    try {
+      const stats = await s3.usageStats();
+      assert.strictEqual(stats.uploads, 1);
+      assert.strictEqual(stats.partBytes, 0);
+      assert.strictEqual(stats.total, 3500);
+    } finally {
+      s3.listParts = origListParts;
+      await s3.request('DELETE', s3.objURL('gone.bin') + '?uploadId=' + uploadId, null, null, null);
+    }
   });
 });
 

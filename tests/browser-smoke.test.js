@@ -156,6 +156,15 @@ test('R2Config.validate：各字段格式校验', () => {
   assert.match(C.validate({ ...base, publicUrl: 'img.x.com' }).errors.publicUrl, /https/);
   assert.match(C.validate({ ...base, customDomain: 'img.x.com' }).errors.customDomain, /https/);
   assert.strictEqual(C.validate({ ...base, publicUrl: '', customDomain: '' }).ok, true, '可选字段留空应通过');
+  // 只有协议头、没有域名的半截地址必须被拒绝
+  assert.ok(C.validate({ ...base, endpoint: 'https://' }).errors.endpoint, 'https:// 本身不是有效 endpoint');
+  assert.ok(C.validate({ ...base, customDomain: 'https://' }).errors.customDomain, 'https:// 本身不是有效自定义域');
+  // 容量上限必须是大于 0 的数字；非法值不能静默通过后按默认 10GB 处理
+  assert.strictEqual(C.validate({ ...base, capacityGB: '5' }).ok, true);
+  assert.strictEqual(C.validate({ ...base, capacityGB: '2.5' }).ok, true);
+  assert.ok(C.validate({ ...base, capacityGB: '5GB' }).errors.capacityGB, '5GB 应被拒绝');
+  assert.ok(C.validate({ ...base, capacityGB: '0' }).errors.capacityGB, '0 应被拒绝');
+  assert.ok(C.validate({ ...base, capacityGB: '-1' }).errors.capacityGB, '负数应被拒绝');
 });
 
 test('R2Config.publicUrlOf：优先级、编码与未配置时的回退', () => {

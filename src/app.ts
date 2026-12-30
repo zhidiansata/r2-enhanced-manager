@@ -16,6 +16,15 @@
   ].forEach(function (id) { EL[id] = document.getElementById(id); });
 
   var cfg = R2Config;
+  var CORS_EXAMPLE = '[\n' +
+    '  {\n' +
+    '    "AllowedOrigins": ["*"],\n' +
+    '    "AllowedMethods": ["GET", "HEAD", "PUT", "POST", "DELETE"],\n' +
+    '    "AllowedHeaders": ["*"],\n' +
+    '    "ExposeHeaders": ["ETag"],\n' +
+    '    "MaxAgeSeconds": 3600\n' +
+    '  }\n' +
+    ']';
   var activeConfig = null;
   var s3 = null;
   var currentDir = '';        // 当前目录前缀，始终以 '/' 结尾或为空
@@ -94,11 +103,6 @@
     s = String(s);
     if (!ESC_RE.test(s)) return s; // 快路径：绝大多数文件名不含特殊字符，零分配
     return s.replace(/[&<>"']/g, function (c) { return ESC_MAP[c]; });
-  }
-
-  /** 容错解码：key 里可能含有裸 '%'（如「100%」文件夹），decodeURIComponent 会抛 URIError */
-  function safeDecode(s) {
-    try { return decodeURIComponent(s); } catch (e) { return s; }
   }
 
   var fmtTimer;
@@ -353,11 +357,25 @@
     return config.bucket + ' · ' + short;
   }
 
+  /** 上传/删除/移动/重命名进行中：配置切换、配置修改等操作必须拒绝，避免串桶 */
+  function configLocked(): boolean {
+    return !!(uploadActive || opBusy);
+  }
+
   function applyConfig(config) {
+    var prevId = activeConfig ? activeConfig.id : '';
+    if (configLocked() && (config ? config.id : '') !== prevId) {
+      toast('有操作正在进行中，请等待完成后再切换配置', 'err');
+      renderConfigSelect();
+      return;
+    }
     activeConfig = config;
     s3 = config ? buildClient(config) : null;
     overlayClose('config'); // 保存/切换配置会回到文件页：同步浮层与历史栈
-    dirCacheClear(); // 缓存不区分桶：切换配置必须整体失效，否则会显示旧桶的目录内容
+    // 缓存不区分桶：切换配置必须清空内存缓存；只清「旧配置」的 IndexedDB，
+    // 不能用刚生效的新配置 id 去删（否则每次启动/切换都会把新配置的持久缓存删光）
+    if (prevId && (!config || config.id !== prevId)) dirCacheClear(prevId);
+    else dirCacheClear();
     dirBitsCache.clear(); // 文件夹内容索引同理
     if (config) {
       // 预热 R2 endpoint 的 TLS 握手（preconnect）：后续第一 个 API 请求省 1 个 RTT
@@ -375,9 +393,7 @@
       } catch (e) { /* endpoint 非法时忽略 */ }
       // 持久化当前选择：否则切换配置后刷新页面会跳回旧配置
       cfg.setActive(config.id);
-      var fullLabel = config.bucket + ' · ' + config.endpoint.replace(/^https?:\/\//, '');
       updateConnStatus('on', connLabel(config));
-      $('connStatus').title = fullLabel;
       $('cfgSelect').value = config.id;
     } else {
       updateConnStatus('', '未连接');
@@ -528,6 +544,7 @@
 
   function saveConfig(e) {
     if (e) e.preventDefault();
+    if (configLocked()) { toast('有操作正在进行中，请等待完成后再保存配置', 'err'); return; }
     var form = $('cfgForm');
     cfg.FIELDS.forEach(function (f) {
       var input = form.elements[f.key];
@@ -556,7 +573,7 @@
   function renderConnError(title, lines) {
     var box = $('cfgErrors');
     var html = '<p><strong>' + escapeHtml(title) + '</strong></p><ul>';
-    (lines || []).forEach(function (l) { html += '<li>' + escapeHtml(l) + '</li>'; });
+    (lines || []).forEach(function (l) { html += '<li>' + escapeHtml(l).replace(/\n/g, '<br>') + '</li>'; });
     html += '</ul>';
     box.innerHTML = html;
     box.hidden = false;
@@ -602,13 +619,13 @@
       try { origin = location.origin; } catch (e) { /* ignore */ }
       renderConnError('浏览器无法访问 R2（无 HTTP 响应）', [
         '最常见原因：存储桶 CORS 未配置或有误。请到 Cloudflare 控制台 → R2 → ' + (data.bucket || '') +
-          ' → Settings → Public bucket access → CORS 添加规则：',
-        '· AllowedOrigins 填本站域名（不带斜杠）：' + origin,
-        '· AllowedMethods：GET / HEAD / PUT / POST / DELETE',
-        '· AllowedHeaders：["*"]（必须包含，否则 Authorization 等签名头会被预检拦截）',
-        '· 注意：手机访问的域名可能与电脑不同（如 pages.dev 与自定义域），每个入口的域名都要加进 AllowedOrigins。',
+          ' → Settings → Public bucket access → CORS 添加下面规则（与设置页下方示例为同一份，可直接照抄）：',
+        CORS_EXAMPLE,
+        '如果只想允许自己的站点，把 AllowedOrigins 的 ["*"] 换成 ["' + origin + '"]（不要带结尾斜杠）。',
+        'AllowedHeaders 必须放行 Authorization 等签名头（示例已用 ["*"]）；ExposeHeaders 需含 ETag 以支持大文件分片上传。',
+        '注意：若没用 * 通配，手机访问的域名可能与电脑不同（如 pages.dev 与自定义域），每个入口的域名都要加进 AllowedOrigins。',
         '其次：Endpoint 域名不可达或填错（应形如 https://<account>.r2.cloudflarestorage.com）。',
-        '提示：可用本地诊断脚本绕过浏览器验证配置是否正确（见 README「连接失败排查」章节）。'
+        '配置好后点「测试连接」重试。'
       ]);
       return;
     }
@@ -688,6 +705,7 @@
     input.onchange = function () {
       var f = input.files && input.files[0];
       if (!f) return;
+      if (configLocked()) { toast('有操作正在进行中，请等待完成后再导入配置', 'err'); return; }
       var reader = new FileReader();
       reader.onload = function () {
         try {
@@ -719,6 +737,7 @@
 
   /** 执行粘贴导入 */
   function doPasteImport() {
+    if (configLocked()) { toast('有操作正在进行中，请等待完成后再导入配置', 'err'); return; }
     var text = $('pasteImportText').value.trim();
     if (!text) {
       toast('请先粘贴导出的 JSON 内容', 'err');
@@ -782,6 +801,7 @@
   }
 
   function clearLocal() {
+    if (configLocked()) { toast('有操作正在进行中，请等待完成后再清除配置', 'err'); return; }
     if (!confirm('确定清除本机保存的全部配置吗？\n此操作不可撤销，不会删除 R2 中的任何文件。')) return;
     cfg.clearAll();
     purgeLegacyUsageStorage(); // 清掉旧版本持久化过的容量缓存（现已不再使用）
@@ -1123,9 +1143,9 @@
     idbPut((activeConfig ? activeConfig.id : '') + '|' + prefix,
       { dir: prefix, items: items, time: Date.now(), partial: !!partial });
   }
-  function dirCacheClear() {
+  function dirCacheClear(configId?) {
     dirCache.clear();
-    idbDelByConfig(activeConfig ? activeConfig.id : '');
+    if (configId) idbDelByConfig(configId);
   }
 
   // ---------- IndexedDB 目录持久缓存（SWR） ----------
@@ -1221,7 +1241,6 @@
 
   /** 文件夹内容索引按前缀失效：自身、父链、以及所有以其开头的子目录条目 */
   function dirBitsInvalidate(prefix?) {
-    dirBitsGen++; // 作废在途的 ensureDirBits 扫描（其回调会把已删除条目重新标 ready）
     dirBitsCache.delete(prefix);
     if (prefix) {
       var inner = prefix.slice(0, -1);
@@ -1365,7 +1384,7 @@
       token = page.nextContinuationToken;
     }
     if (seq !== loadSeq) return;
-    if (token !== null) toast('目录超过 5 万条，仅显示前 5 万条', 'err'); // 翻页上限截断不静默
+    if (!bgFailed && token !== null) toast('目录超过 5 万条，仅显示前 5 万条', 'err'); // 翻页上限截断不静默
     if (bgFailed) {
       if (dir === currentDir) {
         items = all.filter(function (i) { return dir === '' || i.name !== dir; });
@@ -1422,11 +1441,11 @@
     var html = '<span class="crumb-item ' + (parts.length === 0 ? 'current' : '') + '" data-dir="">🏠 根目录</span>';
     var acc = '';
     parts.forEach(function (p, i) {
-      acc += safeDecode(p) + '/';
+      acc += p + '/';
       var last = i === parts.length - 1;
       html += '<span class="crumb-sep">/</span>' +
         '<span class="crumb-item ' + (last ? 'current' : '') + '" data-dir="' + escapeHtml(acc) + '">' +
-        escapeHtml(safeDecode(p)) + '</span>';
+        escapeHtml(p) + '</span>';
     });
     bc.innerHTML = html;
     // 面包屑为单行横向滚动，进入深层目录后滚到末尾让当前目录可见
@@ -1465,7 +1484,6 @@
   // 索引只扫当前目录子树（不扫全桶），按目录前缀缓存；
   // 删除/移动/改名整体失效（惰性重建），上传增量合并到所有受影响的目录条目。
   var dirBitsCache = new Map();  // dirPrefix -> { state: 'scanning'|'ready', byFolder: Map<folderName, bits> }
-  var dirBitsGen = 0;            // 失效代际：作废进行中的扫描
 
   function typeBitsFor(name) {
     return {
@@ -1487,7 +1505,6 @@
     }
     entry = { state: 'scanning', byFolder: new Map() };
     dirBitsCache.set(dir, entry);
-    var gen = ++dirBitsGen;
     var map = entry.byFolder;
     // 流式累加：不落整棵子树数组
     s3.listEach(dir, function (pageItems) {
@@ -1507,11 +1524,13 @@
         if (bits.docs) cur.docs = true;
       }
     }).then(function () {
-      if (gen !== dirBitsGen) return; // 期间发生过结构写操作：本轮作废
+      // 按目录自己的条目身份判断失效：本目录被失效/淘汰/替换后，旧扫描结果作废；
+      // 其他目录的失效不会影响正在扫描的本目录
+      if (dirBitsCache.get(dir) !== entry) return;
       entry.state = 'ready';
       scheduleRenderTable(); // 索引就绪：重渲染以应用过滤
     }).catch(function () {
-      if (gen !== dirBitsGen) return;
+      if (dirBitsCache.get(dir) !== entry) return;
       dirBitsCache.delete(dir); // 扫描失败：下次进入分区重试
     });
     return entry;
@@ -1604,7 +1623,10 @@
     var filtered = items;
     if (searchText) {
       var q = searchText.toLowerCase();
-      filtered = filtered.filter(function (i) { return i.name.toLowerCase().indexOf(q) !== -1; });
+      filtered = filtered.filter(function (i) {
+        var rel = currentDir && i.name.indexOf(currentDir) === 0 ? i.name.slice(currentDir.length) : i.name;
+        return rel.toLowerCase().indexOf(q) !== -1;
+      });
     }
     // 文件夹在前、按名排序（不用 localeCompare：ICU collator 大列表极慢）
     var result = sectionItems(filtered).slice().sort(function (a, b) {
@@ -2151,6 +2173,15 @@
     }
     // 容量限制：按桶内真实用量校验（必要时先全量扫描），超出上限禁止上传
     if (!(await checkCapacityForUpload(entries))) return;
+    // 整个上传只使用开始时捕获的客户端与配置 id：中途即使配置变化，剩余文件也不会写到别的桶
+    var client = s3;
+    var opCfgId = activeConfig ? activeConfig.id : '';
+    if (!client || !opCfgId || !s3 || !activeConfig || activeConfig.id !== opCfgId) return;
+    var oldSizes = Object.create(null);
+    entries.forEach(function (e) {
+      var hit = itemMap.get(e.key);
+      if (hit && !hit.isFolder) oldSizes[e.key] = Number(hit.size) || 0;
+    });
     uploadActive = true; // 上传期间拦截意外关闭页面
     beginOp();
     showProgress(0, '准备上传…', '');
@@ -2160,6 +2191,7 @@
     var activeNames = [];
     var succeededKeys = [];
     var succeededBytes = 0;
+    var succeededOverwrites = 0;
     var uploadError = null;
 
     async function worker() {
@@ -2171,7 +2203,7 @@
         var ok = true;
         await new Promise(function (resolve, reject) {
           // 大文件自动分片（单片可重试），小文件走带进度 PUT
-          s3.uploadSmart(e.key, e.body, e.extra, function (p) {
+          client.uploadSmart(e.key, e.body, e.extra, function (p) {
             var filePct = p && p.percent != null ? p.percent : 0;
             // 条宽 = 整体进度（已完成文件数 + 当前文件字节进度折算）
             showProgress(
@@ -2184,11 +2216,11 @@
           ok = false;
           uploadError = err;
         });
-        if (!ok && s3.head) {
+        if (!ok) {
           // 响应丢失（中断发生在对象已写入之后）会"报失败但实际成功"——HEAD 复核：
           // 对象存在且大小与待传文件一致时按成功计
           try {
-            var meta = await s3.head(e.key);
+            var meta = await client.head(e.key);
             if (meta && meta.size != null && e.body && e.body.size != null &&
                 Number(meta.size) === Number(e.body.size)) {
               ok = true;
@@ -2206,7 +2238,12 @@
         uploadError = null;
         if (ok) {
           succeededKeys.push(e.key);
-          if (e.body && e.body.size) succeededBytes += e.body.size;
+          succeededBytes += (e.body && e.body.size) ? Number(e.body.size) : 0;
+          // 覆盖上传：对象已存在时用「新大小 - 旧大小」调账，对象数不增加
+          if (Object.prototype.hasOwnProperty.call(oldSizes, e.key)) {
+            succeededBytes -= oldSizes[e.key];
+            succeededOverwrites++;
+          }
         }
         activeNames = activeNames.filter(function (n) { return n !== thisName; });
         done++;
@@ -2220,7 +2257,6 @@
     }
     await Promise.all(workers);
     uploadActive = false;
-    folderIndexAddKeys(succeededKeys); // 增量更新文件夹内容索引（就绪时），不触发重扫
     hideProgress();
     endOp(); // 与其他调用点一致：hideProgress 先于 endOp（否则会误判"没有其他操作"而提前隐藏）
     if (failed.length) {
@@ -2228,11 +2264,21 @@
     } else {
       toast('已上传 ' + entries.length + ' 个文件', 'ok');
     }
-    usageAdjust(succeededBytes, succeededKeys.length); // 即时修正显示数字并写回 R2 记录；有失败项时残留分片只能靠重扫发现
-    if (failed.length) scanUsage(); // 失败场景后台重新全量精算一次，校准碎片占用
-    dirCacheInvalidate(currentDir);
-    dirBitsInvalidate(currentDir);
-    loadDir();
+    var sameCfg = !!(activeConfig && activeConfig.id === opCfgId && s3 === client);
+    if (sameCfg) {
+      folderIndexAddKeys(succeededKeys); // 增量更新文件夹内容索引（就绪时），不触发重扫
+      // 覆盖上传的视频：清掉旧封面缓存（键含旧大小/内容），避免 IndexedDB 只增不减
+      var thumbCleanups = [];
+      succeededKeys.forEach(function (k) {
+        if (VIDEO_RE.test(k)) thumbCleanups.push(vthumbDelByPrefix(k));
+      });
+      if (thumbCleanups.length) await Promise.all(thumbCleanups);
+      usageAdjust(succeededBytes, succeededKeys.length - succeededOverwrites); // 即时修正显示数字并写回 R2 记录；有失败项时残留分片只能靠重扫发现
+      if (failed.length) scanUsage(); // 失败场景后台重新全量精算一次，校准碎片占用
+      dirCacheInvalidate(currentDir);
+      dirBitsInvalidate(currentDir);
+      loadDir();
+    }
   }
 
   $('fileInput').addEventListener('change', function (e) {
@@ -2535,6 +2581,31 @@
     }).catch(function () { return false; }); // 缓存失败不影响功能，下次重截
   }
 
+  /** 删除当前配置下某个对象（或文件夹前缀）对应的全部视频封面缓存条目（key = 配置id:对象名:大小） */
+  function vthumbDelByPrefix(prefix) {
+    var cfgId = activeConfig ? activeConfig.id : '';
+    // 文件前缀补 ':'，避免删 a.mp4 时误伤 a.mp4.bak 的封面；文件夹前缀自带 '/' 直接按路径前缀匹配
+    var fullPrefix = cfgId + ':' + prefix + (prefix.slice(-1) === '/' ? '' : ':');
+    return vthumbDbOpen().then(function (db) {
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction(VTHUMB_STORE, 'readwrite');
+          var store = tx.objectStore(VTHUMB_STORE);
+          var req = store.openCursor();
+          req.onsuccess = function () {
+            var cur = req.result;
+            if (!cur) return;
+            if (String(cur.key).indexOf(fullPrefix) === 0) cur.delete();
+            cur.continue();
+          };
+          tx.oncomplete = function () { resolve(true); };
+          tx.onerror = function () { resolve(false); };
+          tx.onabort = function () { resolve(false); };
+        } catch (e) { resolve(false); }
+      });
+    }).catch(function () { return false; });
+  }
+
   /**
    * 分析一帧的颜色丰富度：0-100。黑屏/纯色画面接近 0，正常画面几十以上。
    * px：RGBA 像素数组（调用方先缩到 32px 宽采样，开销可忽略）。
@@ -2824,48 +2895,63 @@
     opBusy = true;
     beginOp();
     try {
+      var client = s3;
       showProgress(0, '正在删除…', '');
       // 文件夹递归展开：只删占位对象会让子树内容全部残留（表现为"删完了但文件夹还在"）。
-      // 展开时流式累加子树字节数——容量扣减因此对文件夹也精确，无需再标记"可能不准"。
+      // 展开时流式记录每个 key 的字节数（容量只能按「实际删除成功」的项扣减）。
       var allKeys = [];
       var seen = Object.create(null);
-      var removedBytes = 0;
+      var sizeByKey = Object.create(null);
       for (var ni = 0; ni < names.length; ni++) {
         var name = names[ni];
         if (name.slice(-1) === '/') {
-          await s3.listEach(name, function (subItems) {
+          await client.listEach(name, function (subItems) {
             for (var si = 0; si < subItems.length; si++) {
-              var k = subItems[si].name;
-              if (!seen[k]) { seen[k] = 1; allKeys.push(k); }
-              removedBytes += Number(subItems[si].size) || 0;
+              var it = subItems[si];
+              var k = it.name;
+              if (!seen[k]) { seen[k] = 1; allKeys.push(k); sizeByKey[k] = Number(it.size) || 0; }
             }
           });
-          if (!seen[name]) { seen[name] = 1; allKeys.push(name); } // 文件夹占位标记
-        } else {
-          if (!seen[name]) { seen[name] = 1; allKeys.push(name); }
+          if (!seen[name]) { seen[name] = 1; allKeys.push(name); sizeByKey[name] = 0; } // 文件夹占位标记
+        } else if (!seen[name]) {
+          seen[name] = 1;
+          allKeys.push(name);
           var hit = itemMap.get(name);
-          removedBytes += hit ? (Number(hit.size) || 0) : 0;
+          sizeByKey[name] = hit ? (Number(hit.size) || 0) : 0;
         }
       }
       // NoSuchKey 不算失败：删除的期望终态就是「key 不存在」，
       // 隐式文件夹（只有内容、没有 0 字节占位标记）删标记时必然 404
       var failed = [];
       var deletedCount = 0;
+      var deletedBytes = 0;
       for (var i = 0; i < allKeys.length; i += 200) {
         var batch = allKeys.slice(i, i + 200);
-        var result = await s3.remove(batch, function (cur, total) {
+        var result = await client.remove(batch, function (cur, total) {
           showProgress(cur / total * 100, '正在删除…', cur + ' / ' + total);
         });
-        deletedCount += result.deleted.length;
+        (result.deleted || []).forEach(function (d) {
+          deletedCount++;
+          deletedBytes += sizeByKey[d.key] || 0;
+        });
         (result.failed || []).forEach(function (f) {
           if (f.code !== 'NoSuchKey') failed.push(f);
         });
       }
       hideProgress();
-      usageAdjust(-removedBytes, -deletedCount); // 子树字节数在展开时已知，精确扣减并写回 R2 记录
+      // 只扣「真正删除成功」的字节与数量；失败项若也扣掉，容量记录会长期偏低
+      usageAdjust(-deletedBytes, -deletedCount);
       selected.clear();
-      if (failed.length) toast('删除完成，失败 ' + failed.length + ' 项：' + baseName(failed[0].key), 'err');
-      else toast('已删除 ' + deletedCount + ' 项', 'ok');
+      var thumbPrefixes = names.filter(function (n) { return n.slice(-1) === '/' || VIDEO_RE.test(n); });
+      if (thumbPrefixes.length) {
+        await Promise.all(thumbPrefixes.map(function (p) { return vthumbDelByPrefix(p); }));
+      }
+      if (failed.length) {
+        toast('删除完成，失败 ' + failed.length + ' 项：' + baseName(failed[0].key), 'err');
+        scanUsage(); // 部分删除失败：后台全量精算校准容量记录
+      } else {
+        toast('已删除 ' + deletedCount + ' 项', 'ok');
+      }
       dirCacheInvalidate(currentDir);
       dirBitsInvalidate(currentDir);
       loadDir();
@@ -2876,6 +2962,63 @@
   }
 
   // ---------- 移动（跨目录） ----------
+  /** 目标已存在同名对象/文件夹时直接报错，禁止 CopyObject 静默覆盖 */
+  async function assertDestAvailable(client, dest, isFolder) {
+    if (isFolder) {
+      var page = await client.list({ prefix: dest, maxKeys: 1, delimiter: null });
+      if ((page.items && page.items.length) || page.truncated) throw new Error('目标位置已存在同名文件夹');
+      return;
+    }
+    var exists = false;
+    try { await client.head(dest); exists = true; }
+    catch (err) {
+      if (!(err && (err.status === 404 || err.code === 'NoSuchKey'))) throw err;
+    }
+    if (exists) throw new Error('目标位置已存在同名文件');
+  }
+
+  /**
+   * 整棵文件夹子树的服务端搬迁（移动与重命名共用）：
+   *   - 列出源前缀下全部对象（包含 0 字节文件夹标记，保证空子文件夹不丢失）
+   *   - 并发复制到目标前缀；任一失败时回滚已复制目标 key，源目录不动
+   *   - 全部复制成功后删除旧前缀；删除源失败不抛出复制失败，而是返回 sourceDeleteError 供调用方提示
+   */
+  async function moveTree(client, srcPrefix, destPrefix, onProgress?) {
+    var allKeys = [];
+    await client.listEach(srcPrefix, function (items) {
+      for (var i = 0; i < items.length; i++) allKeys.push(items[i].name);
+    });
+    if (!allKeys.length) {
+      // 源目录在列举期间已不存在/没有任何标记：至少把目标空文件夹建出来
+      await client.mkdir(destPrefix);
+      return { copiedCount: 0, sourceDeleteError: null };
+    }
+    var copied = 0;
+    var copiedDest = [];
+    try {
+      await runPool(allKeys, async function (srcKey) {
+        var destKey = destPrefix + srcKey.slice(srcPrefix.length);
+        await client.copy(srcKey, destKey);
+        copiedDest.push(destKey);
+        copied++;
+        if (onProgress) onProgress(copied, allKeys.length, srcKey);
+      }, 4);
+    } catch (copyErr) {
+      // 复制失败：回滚已复制的目标 key（源目录不动），避免半成品状态
+      if (copiedDest.length) {
+        try { await deleteKeys(copiedDest, client); } catch (e) { /* 回滚失败：保留现场供用户检查 */ }
+      }
+      throw copyErr;
+    }
+    var sourceDeleteError = null;
+    try {
+      await deleteKeys(allKeys, client);
+    } catch (delErr) {
+      sourceDeleteError = delErr;
+    }
+    return { copiedCount: copiedDest.length, sourceDeleteError: sourceDeleteError };
+  }
+
   /**
    * 批量移动到目标目录。底层与重命名相同：服务端 CopyObject 复制后删除原件，
    * 不经过浏览器中转。文件夹会递归移动整棵子树。
@@ -2901,59 +3044,42 @@
       toast('以下文件夹不能移动到其自身内部：' + blocked.join('、'), 'err');
     }
     if (!valid.length) return;
+    var client = s3;
+    if (!client) return;
     opBusy = true;
     beginOp();
     try {
       showProgress(0, '正在移动…', '');
       var done = 0;
       var failed = [];
+      var sourceDeleteFailed = false;
       for (var i = 0; i < valid.length; i++) {
         var v = valid[i];
         try {
+          await assertDestAvailable(client, v.dest, v.isFolder);
           if (v.isFolder) {
-            // 流式收集子树（不落完整对象数组）；objectKeys 供并发复制，allKeys 供删除
-            var allKeys = [];
-            var objectKeys = [];
-            await s3.listEach(v.name, function (items) {
-              for (var i = 0; i < items.length; i++) {
-                allKeys.push(items[i].name);
-                if (!items[i].isFolder) objectKeys.push(items[i].name);
-              }
+            var res = await moveTree(client, v.name, v.dest, function (copied, total) {
+              // 条宽 = 整体进度（当前文件夹复制比例折算到全部待移动项）
+              showProgress(
+                (done + copied / total) / valid.length * 100,
+                baseName(v.name),
+                '复制中 ' + copied + ' / ' + total
+              );
             });
-            // 并发复制（4 路）；失败时回滚已复制的目标 key（源目录不动），
-            // 避免"新目录有部分文件、旧目录还在"的半成品状态
-            var copied = 0;
-            var copiedDest = [];
-            try {
-              await runPool(objectKeys, async function (srcKey) {
-                var destKey = v.dest + srcKey.slice(v.name.length);
-                await s3.copy(srcKey, destKey);
-                copiedDest.push(destKey);
-                copied++;
-                // 条宽 = 整体进度（当前文件夹复制比例折算到全部待移动项）
-                showProgress(
-                  (done + copied / objectKeys.length) / valid.length * 100,
-                  baseName(v.name),
-                  '复制中 ' + copied + ' / ' + objectKeys.length
-                );
-              }, 4);
-            } catch (copyErr) {
-              if (copiedDest.length) {
-                try { await deleteKeys(copiedDest); } catch (e) { /* 回滚失败：保留现场供用户检查 */ }
-              }
-              throw copyErr;
+            if (res.sourceDeleteError) {
+              sourceDeleteFailed = true;
+              toast('已复制到目标位置，但删除源文件夹失败：' + (res.sourceDeleteError.message || res.sourceDeleteError), 'err');
             }
-            // 空文件夹没有子对象可复制，需在目标位置写入目录占位对象，否则文件夹会消失
-            if (!objectKeys.length) await s3.mkdir(v.dest);
-            try {
-              await deleteKeys(allKeys);
-            } catch (err) {
-              // 复制已成功但清理源失败：目标完整、源残留，提示用户手动清理而非静默
-              toast('已复制到目标位置，但删除源文件夹失败：' + (err.message || err), 'err');
-            }
+            await vthumbDelByPrefix(v.name);
           } else {
-            await s3.copy(v.name, v.dest);
-            await deleteKeys([v.name]);
+            await client.copy(v.name, v.dest);
+            try {
+              await deleteKeys([v.name], client);
+            } catch (delErr) {
+              sourceDeleteFailed = true;
+              toast('已复制到目标位置，但删除源文件失败：' + (delErr.message || delErr), 'err');
+            }
+            if (VIDEO_RE.test(v.name)) await vthumbDelByPrefix(v.name);
           }
           done++;
           showProgress(done / valid.length * 100, '已移动 ' + baseName(v.name), done + ' / ' + valid.length);
@@ -2966,6 +3092,8 @@
       hideProgress();
       if (failed.length) {
         toast('移动完成，失败 ' + failed.length + ' 项：' + failed[0] + (failed.length > 1 ? ' 等' : ''), 'err');
+      } else if (sourceDeleteFailed) {
+        toast('已移动 ' + done + ' 项，但部分源文件未清理，请手动删除', 'err');
       } else {
         toast('已移动 ' + done + ' 项到「' + (baseName(targetDir) || '根目录') + '」', 'ok');
       }
@@ -3008,11 +3136,11 @@
     var html = '<span class="move-crumb-item ' + (parts.length === 0 ? 'current' : '') + '" data-dir="">🏠 根目录</span>';
     var acc = '';
     parts.forEach(function (p, i) {
-      acc += safeDecode(p) + '/';
+      acc += p + '/';
       var last = i === parts.length - 1;
       html += '<span class="crumb-sep">/</span>' +
         '<span class="move-crumb-item ' + (last ? 'current' : '') + '" data-dir="' + escapeHtml(acc) + '">' +
-        escapeHtml(safeDecode(p)) + '</span>';
+        escapeHtml(p) + '</span>';
     });
     crumb.innerHTML = html; // 点击走 bindBreadcrumbDelegate 的委托
     var same = moveState.target === currentDir;
@@ -3073,7 +3201,7 @@
       return;
     }
     if (next === baseName(name)) return;
-    var nameErr = entryNameError(next);
+    var nameErr = entryNameError(next, isFolder);
     if (nameErr) {
       toast(nameErr, 'err');
       return;
@@ -3088,91 +3216,79 @@
       toast('有操作正在进行中，请稍候', 'err');
       return;
     }
+    var client = s3;
+    if (!client) return;
     opBusy = true;
     beginOp();
     try {
+      await assertDestAvailable(client, dest, isFolder);
       if (isFolder) {
         // 文件夹重命名：复制整棵子树到新前缀，再删除旧前缀
         showProgress(null, '正在统计文件夹内容…', '');
-        try {
-          // 流式收集子树
-          var allKeys = [];
-          var objectKeys = [];
-          await s3.listEach(src, function (items) {
-            for (var i = 0; i < items.length; i++) {
-              allKeys.push(items[i].name);
-              if (!items[i].isFolder) objectKeys.push(items[i].name);
-            }
-          });
-          var total = objectKeys.length + 1; // 末尾还需删除旧的文件夹标记
-          var step = 0;
-          // 并发复制（4 路）；失败时回滚已复制的目标 key（源目录不动）
-          var copiedDest = [];
-          try {
-          await runPool(objectKeys, async function (k) {
-            await s3.copy(k, dest + k.slice(src.length));
-            copiedDest.push(dest + k.slice(src.length));
-            step++;
-            showProgress(step / total * 100, '正在移动 ' + baseName(k), step + ' / ' + total);
-          }, 4);
-          } catch (copyErr) {
-            if (copiedDest.length) {
-              try { await deleteKeys(copiedDest); } catch (e) { /* 回滚失败：保留现场供用户检查 */ }
-            }
-            throw copyErr;
-          }
-          // 删除旧前缀下的全部内容（含 0 字节的文件夹标记）；deleteKeys 内部并发删除。
-          // 复制已成功、删除源失败 ≠ 重命名失败：目标完整，仅提示旧目录未清理
-          var delFailed = null;
-          try {
-            await deleteKeys(allKeys);
-          } catch (delErr) {
-            delFailed = delErr;
-          }
-          step = total;
-          showProgress(100, '完成', '');
-          setTimeout(hideProgress, 500);
-          if (delFailed) {
-            toast('已复制为「' + baseName(dest) + '」，但删除旧文件夹失败：' + (delFailed.message || delFailed), 'err');
-          } else {
-            toast('文件夹已重命名为「' + baseName(dest) + '」', 'ok');
-          }
-          dirCacheInvalidate(currentDir);
-          dirBitsInvalidate(currentDir);
-          loadDir();
-        } catch (err) {
-          hideProgress();
-          toast('重命名失败：' + err.message, 'err');
+        var res = await moveTree(client, src, dest, function (copied, total) {
+          showProgress(copied / total * 100, '正在重命名 ' + baseName(src), copied + ' / ' + total);
+        });
+        await vthumbDelByPrefix(src);
+        showProgress(100, '完成', '');
+        setTimeout(hideProgress, 500);
+        if (res.sourceDeleteError) {
+          toast('已复制为「' + baseName(dest) + '」，但删除旧文件夹失败：' + (res.sourceDeleteError.message || res.sourceDeleteError), 'err');
+        } else {
+          toast('文件夹已重命名为「' + baseName(dest) + '」', 'ok');
         }
-        return;
-      }
-      try {
-        await s3.copy(src, dest);
-        await deleteKeys([src]);
-        toast('已重命名', 'ok');
         dirCacheInvalidate(currentDir);
         dirBitsInvalidate(currentDir);
         loadDir();
-      } catch (err) {
-        toast('重命名失败：' + err.message, 'err');
+        return;
       }
+      await client.copy(src, dest);
+      try {
+        await deleteKeys([src], client);
+      } catch (delErr) {
+        toast('已复制为「' + baseName(dest) + '」，但删除原文件失败：' + (delErr.message || delErr), 'err');
+        if (VIDEO_RE.test(src)) await vthumbDelByPrefix(src);
+        dirCacheInvalidate(currentDir);
+        dirBitsInvalidate(currentDir);
+        loadDir();
+        return;
+      }
+      if (VIDEO_RE.test(src)) await vthumbDelByPrefix(src);
+      toast('已重命名', 'ok');
+      dirCacheInvalidate(currentDir);
+      dirBitsInvalidate(currentDir);
+      loadDir();
+    } catch (err) {
+      hideProgress();
+      toast('重命名失败：' + (err && err.message ? err.message : err), 'err');
     } finally {
       opBusy = false;
       endOp();
     }
   }
 
-  async function deleteKeys(names) {
+  async function deleteKeys(names, client?) {
     if (!names.length) return;
+    client = client || s3;
+    var failed = [];
     for (var i = 0; i < names.length; i += 200) {
-      await s3.remove(names.slice(i, i + 200));
+      var result = await client.remove(names.slice(i, i + 200));
+      (result.failed || []).forEach(function (f) {
+        if (f.code !== 'NoSuchKey') failed.push(f);
+      });
+    }
+    if (failed.length) {
+      var err: any = new Error('删除失败 ' + failed.length + ' 项：' + failed[0].key +
+        (failed[0].message ? '（' + failed[0].message + '）' : ''));
+      err.failed = failed;
+      throw err;
     }
   }
 
-  /** 条目名校验（新建/重命名共用）：不含 /、不是 . 或 ..（防止写到父目录等非预期前缀） */
-  function entryNameError(next) {
+  /** 条目名校验（新建/重命名共用）：不含 /、不是 . 或 ..、根目录不得使用保留目录名 _meta */
+  function entryNameError(next, isFolder?) {
     if (next.indexOf('/') !== -1) return '名称不能包含 /';
     if (next === '.' || next === '..') return '名称不能是 . 或 ..';
+    if (isFolder && currentDir === '' && next === '_meta') return '名称 _meta 是站点保留目录，不能使用';
     return null;
   }
 
@@ -3181,7 +3297,7 @@
     if (input === null) return;
     var name = input.trim();
     if (!name) return;
-    var err = entryNameError(name);
+    var err = entryNameError(name, true);
     if (err) {
       toast(err, 'err');
       return;
@@ -3344,6 +3460,7 @@
   // 删除单条配置（区别于「清除本机配置」的全量清除）：仅删本机记录，不动 R2 文件
   $('btnDeleteCfg').addEventListener('click', function () {
     if (!activeConfig) return;
+    if (configLocked()) { toast('有操作正在进行中，请等待完成后再删除配置', 'err'); return; }
     var label = activeConfig.name || activeConfig.bucket;
     if (!confirm('确定删除配置「' + label + '」吗？\n只删除本机保存的这条配置，不会删除 R2 中的任何文件。')) return;
     cfg.remove(activeConfig.id);
@@ -3370,6 +3487,11 @@
     deleteItems(Array.from(selected));
   });
   $('cfgSelect').addEventListener('change', function (e) {
+    if (configLocked()) {
+      toast('有操作正在进行中，请等待完成后再切换配置', 'err');
+      e.target.value = activeConfig ? activeConfig.id : '';
+      return;
+    }
     var list = cfg.loadAll();
     var next = list.filter(function (c) { return c.id === e.target.value; })[0];
     if (next) applyConfig(next);
@@ -3396,15 +3518,17 @@
   });
 
   // ---------- 启动 ----------
-  // CORS 配置提示里显示当前站点域名（浏览器访问本页的 origin，无尾部斜杠），
-  // 用户可直接复制到 R2 桶的 AllowedOrigins
+  // CORS 示例由脚本统一填充（诊断提示与页面示例共用 CORS_EXAMPLE 一份内容），
+  // originHere 仅在用户不想用 * 通配时作为站点域名参考
   var originEl = $('originHere');
   if (originEl) {
     try {
       originEl.textContent = location.origin;
-      originEl.title = '这是浏览器访问本站点的来源域名，请原样复制到 R2 桶 CORS 的 AllowedOrigins（不要带尾部斜杠）';
+      originEl.title = '这是浏览器访问本站点的来源域名；只有不想用 * 通配时，才把它填进 AllowedOrigins（不要带结尾斜杠）';
     } catch (e) { /* ignore */ }
   }
+  var corsExampleEl = $('corsExample');
+  if (corsExampleEl) corsExampleEl.textContent = CORS_EXAMPLE;
   renderConfigSelect();
   purgeLegacyUsageStorage(); // 本版本不再使用容量缓存：启动即清掉旧键
   document.body.classList.toggle('mobile', IS_MOBILE);
