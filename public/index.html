@@ -126,11 +126,12 @@
         <div class="cors-note">
           <strong>连接失败？</strong>最常见原因是存储桶 CORS 未配置或配置有误。
           请到 Cloudflare 控制台 → R2 → 你的桶 → Settings → Public bucket access → CORS，
-          按下面这段配置（把 <code>AllowedOrigins</code> 换成你当前访问本站的域名，
-          <strong>不要带结尾斜杠</strong>，且必须包含 <code>AllowedHeaders: ["*"]</code>）：
+          按下面这段配置（<code>AllowedOrigins</code> 和 <code>AllowedHeaders</code> 都已用 <code>*</code> 放行所有来源和请求头，
+          <strong>直接照抄即可</strong>；若只想允许自己的站点，把 <code>AllowedOrigins</code> 的 <code>*</code> 换成当前站点域名
+          <span id="originHere">（当前站点域名）</span>，<strong>不要带结尾斜杠</strong>）：
           <pre class="cors-json">[
   {
-    "AllowedOrigins": ["<span id="originHere">（当前站点域名）</span>"],
+    "AllowedOrigins": ["*"],
     "AllowedMethods": ["GET", "HEAD", "PUT", "POST", "DELETE"],
     "AllowedHeaders": ["*"],
     "ExposeHeaders": ["ETag"],
