@@ -377,6 +377,7 @@
     if (prevId && (!config || config.id !== prevId)) dirCacheClear(prevId);
     else dirCacheClear();
     dirBitsCache.clear(); // 文件夹内容索引同理
+    presignCache.clear(); // 预签名 URL 与配置凭证/桶绑定，配置变化后必须失效
     if (config) {
       // 预热 R2 endpoint 的 TLS 握手（preconnect）：后续第一 个 API 请求省 1 个 RTT
       try {
@@ -425,6 +426,29 @@
         resetUsage();
         usage.reading = true; // 容量条先显示「读取容量记录…」，记录到达（或判定无记录）后切换
         renderUsageText();
+        // 先用本机 IDB 里的上次容量记录秒显，网络校验随后覆盖（R2 记录读不到时仍可先看到上次数字）
+        idbGet(config.id + '|_usage').then(function (local) {
+          if (!activeConfig || activeConfig.id !== config.id) return;
+          if (!local || !(Number(local.time) > Date.now() - 7 * 24 * 60 * 60 * 1000)) return;
+          if (!isFinite(local.totalBytes) || local.totalBytes < 0) return;
+          if (usage.scanId === config.id) return; // 全量扫描已接管，不覆盖扫描进度
+          if (usage.id === config.id && usage.scannedAt) return; // 网络记录/扫描已先到
+          usage.idbSeed = true;
+          usage.id = config.id;
+          usage.objectBytes = local.totalBytes;
+          usage.partBytes = 0;
+          usage.bytes = local.totalBytes;
+          usage.objectCount = Number(local.objectCount) || 0;
+          usage.uploads = 0;
+          usage.scannedAt = Number(local.updatedAt) || Date.now();
+          usage.progressCount = null;
+          usage.reading = false;
+          usageCache[config.id] = {
+            objectBytes: usage.objectBytes, partBytes: usage.partBytes, bytes: usage.bytes,
+            objectCount: usage.objectCount, uploads: 0, scannedAt: usage.scannedAt
+          };
+          renderUsageText();
+        });
         // 本会话无数字：读 R2 上的持久容量记录。命中则立即秒显（免全量扫描），
         // 未命中（新桶/记录丢失或损坏）才回退到全量扫描——扫完会写回建立记录
         readUsageRecord().then(function (rec) {
@@ -433,14 +457,16 @@
             // 无记录：自动全量扫描建立基线并写回（自愈路径，仅首次/记录丢失时发生）
             usage.reading = false;
             renderUsageText();
-            if (!(usage.id === config.id && usage.scannedAt)) scanUsage();
+            if (usage.idbSeed || !(usage.id === config.id && usage.scannedAt)) scanUsage();
             return;
           }
-          if (usage.id === config.id && usage.scannedAt) { // 期间已有可信数字（手动扫描接管）
+          if (usage.scanId === config.id) return; // 全量扫描已接管，不覆盖扫描进度
+          if (usage.id === config.id && usage.scannedAt && !usage.idbSeed) { // 期间已有可信数字（手动扫描接管）
             usage.reading = false;
             renderUsageText();
             return;
           }
+          usage.idbSeed = false;
           usage.id = config.id;
           usage.objectBytes = rec.totalBytes;
           usage.partBytes = 0; // 记录不区分分片占用，扫描校准后恢复精确值
@@ -450,6 +476,7 @@
           usage.scannedAt = rec.updatedAt || Date.now();
           usage.progressCount = null;
           usage.reading = false;
+          cacheUsageLocal(config.id, rec.totalBytes, rec.objectCount, usage.scannedAt);
           usageCache[config.id] = {
             objectBytes: usage.objectBytes, partBytes: usage.partBytes, bytes: usage.bytes,
             objectCount: usage.objectCount, uploads: 0, scannedAt: usage.scannedAt
@@ -844,7 +871,8 @@
     scanId: null,    // 进行中的扫描所属配置
     scanSource: null, // 进行中扫描的来源：'manual'（手动点容量条）/ 'auto'（自愈/校准）——文案区分用
     reading: false,  // 正在读取 _meta/usage.json 持久记录（进站/切桶秒显前的过渡状态）
-    progressCount: null // 进行中扫描的已列举对象数（实时进度显示用；非扫描期为 null）
+    progressCount: null, // 进行中扫描的已列举对象数（实时进度显示用；非扫描期为 null）
+    idbSeed: false   // 当前数字只是本机 IDB 预显示，等待网络记录/扫描校准
   };
 
   /** 本会话按配置缓存的扫描快照（config.id -> usage 数据字段快照）。
@@ -911,9 +939,21 @@
     return null;
   }
 
+  /** 把容量记录同时写入本机 IndexedDB：下次打开页面先秒显上次数字，再后台校验 R2 记录 */
+  function cacheUsageLocal(configId, totalBytes, objectCount, updatedAt) {
+    if (!configId) return;
+    idbPut(configId + '|_usage', {
+      totalBytes: Math.max(0, Math.round(Number(totalBytes) || 0)),
+      objectCount: Math.max(0, Math.round(Number(objectCount) || 0)),
+      updatedAt: Number(updatedAt) || Date.now(),
+      time: Date.now()
+    });
+  }
+
   /** 写回容量记录（宽松最后写胜出；失败静默——记录只是加速器，写失败不影响任何功能） */
   function writeUsageRecord(totalBytes, objectCount) {
     var rec = { v: 1, totalBytes: Math.max(0, Math.round(totalBytes)), objectCount: Math.max(0, Math.round(objectCount)), updatedAt: Date.now() };
+    if (activeConfig) cacheUsageLocal(activeConfig.id, rec.totalBytes, rec.objectCount, rec.updatedAt);
     try {
       var body = new Blob([JSON.stringify(rec)], { type: 'application/json' });
       s3.put(META_KEY, body).catch(function () { /* ignore */ });
@@ -956,6 +996,7 @@
     usage.progressCount = null;
     usage.scanSource = null;
     usage.reading = false;
+    usage.idbSeed = false;
   }
 
   /** 当前内存里的用量是否属于当前配置且已完成过一次扫描（唯一可采信的条件） */
@@ -1015,6 +1056,7 @@
     usage.scanId = id;
     usage.scanSource = (source === 'manual') ? 'manual' : 'auto';
     usage.progressCount = null;
+    usage.idbSeed = false; // 扫描开始即接管，旧的本机预显示不再代表当前状态
     renderUsageText(); // 立即渲染「统计中…」
     var task = withRetry(function () {
       return s3.usageStats({
@@ -1303,7 +1345,6 @@
       updateSelBar();
       renderBreadcrumb();
       renderTable();
-      prefetchChildDirs(dir, items.filter(function (i) { return i.isFolder; }));
       if (!cached.partial) return; // 完整缓存：完成
       shown = true;                // partial：界面已有列表，下面静默取全
     } else if (!opts.bypass) {
@@ -1321,7 +1362,6 @@
           updateSelBar();
           renderBreadcrumb();
           renderTable();
-          prefetchChildDirs(dir, items.filter(function (i) { return i.isFolder; }));
           shown = true; // 后台刷新不显示"加载中"
         }
       } catch (e) { /* IDB 不可用：走正常加载 */ }
@@ -1357,7 +1397,6 @@
     bumpItemsVersion();
     renderBreadcrumb();
     renderTable();
-    prefetchChildDirs(dir, items.filter(function (i) { return i.isFolder; }));
 
     if (!first.truncated || !first.nextContinuationToken) {
       dirCachePut(dir, first.items || []); // 单页取完：完整数据可入缓存
@@ -1404,24 +1443,6 @@
       bumpItemsVersion();
       renderTable(keepRows);
       window.scrollTo(0, keepScroll);
-    }
-  }
-
-  /** 预取当前目录下前 5 个子文件夹的第一页：用户点进去时列表已在缓存里，点击即开 */
-  function prefetchChildDirs(dir, list?) {
-    if (!s3) return;
-    var mySeq = loadSeq;
-    var started = 0;
-    for (var i = 0; i < list.length && started < 5; i++) {
-      var f = list[i];
-      if (!f.isFolder || dirCache.has(f.name)) continue;
-      started++;
-      (function (folder) {
-        s3.list({ prefix: folder.name, maxKeys: NET_LITE ? 100 : 200 }).then(function (page) {
-          if (loadSeq !== mySeq) return; // 期间已切换目录/配置：丢弃
-          dirCachePut(folder.name, page.items || [], true); // partial：命中后仍需网络取全
-        }).catch(function () { /* 预取失败静默 */ });
-      })(f);
     }
   }
 
@@ -2331,6 +2352,28 @@
   var AUDIO_RE = /\.(mp3|wav|flac|m4a|aac|ogg|opus)$/i;
   var TEXT_RE = /\.(txt|md|markdown|json|xml|ya?ml|ini|conf|log|csv|tsv|html?|css|js|mjs|cjs|py|jsx|ts|sh|bash|java|c|cpp|h|go|rs|php|rb|sql|toml|properties|cfg|env)$/i;
 
+  /** 预签名 GET URL 的短期缓存：默认签名有效 600 秒，缓存 5 分钟内复用同一 URL，避免图片网格反复 WebCrypto 签名 */
+  var presignCache = new Map();
+  var PRESIGN_TTL_MS = 5 * 60 * 1000;
+  function cachedPresign(name, opts?) {
+    var cfgId = activeConfig ? activeConfig.id : '';
+    var variant = (opts && opts.noDisposition ? 'nd' : 'dl') + '|' + ((opts && opts.expires) || '');
+    var k = cfgId + '|' + variant + '|' + name;
+    var hit = presignCache.get(k);
+    if (hit && hit.exp > Date.now()) return Promise.resolve(hit.url);
+    var client = s3;
+    return client.presignedGetUrl(name, opts).then(function (url) {
+      if (activeConfig && activeConfig.id === cfgId && s3 === client) {
+        presignCache.set(k, { url: url, exp: Date.now() + PRESIGN_TTL_MS });
+        if (presignCache.size > 2000) { // 上限保护：按插入顺序淘汰最旧一批
+          var drop = presignCache.size - 1900;
+          presignCache.forEach(function (v, key) { if (drop-- > 0) presignCache.delete(key); });
+        }
+      }
+      return url;
+    });
+  }
+
   function previewKind(name) {
     if (IMAGE_RE.test(name)) return 'image';
     if (VIDEO_RE.test(name)) return 'video';
@@ -2345,7 +2388,7 @@
     if (!kind) { downloadItem(name); return; }
     // 预签名直链：纯本地签名计算（零网络请求），无论有没有公共链接都先备好
     var presigned = '';
-    try { presigned = await s3.presignedGetUrl(name, { noDisposition: true }); }
+    try { presigned = await cachedPresign(name, { noDisposition: true }); }
     catch (e) { /* 生成失败则无该兜底，最终还有 blob */ }
     var link = publicLink(name);
     // 直链优先级：自定义域公共链接（走 Cloudflare CDN、无限速）> 预签名直链
@@ -2420,7 +2463,7 @@
         ? text + '\n\n…（仅预览前 256KB，完整内容请下载）'
         : (text.length > 200000 ? text.slice(0, 200000) + '\n\n…（内容过长已截断）' : text);
     };
-    s3.presignedGetUrl(name, { noDisposition: true }).then(function (url) {
+    cachedPresign(name, { noDisposition: true }).then(function (url) {
       return fetch(url, { headers: { 'Range': 'bytes=0-' + (RANGE - 1) } }).then(function (r) {
         if (!r.ok) throw new Error('HTTP ' + r.status);
         return r.text();
@@ -2469,7 +2512,7 @@
     beginOp();
     try {
       showProgress(null, '正在准备下载 ' + baseName(name), '');
-      var url = await s3.presignedGetUrl(name);
+      var url = await cachedPresign(name);
       hideProgress();
       triggerDownloadURL(url, baseName(name));
       toast('已开始下载：' + baseName(name), 'ok');
@@ -2489,7 +2532,7 @@
     showProgress(0, '批量下载', '生成直链中…');
     // 预签名是纯 CPU，先全部并行算完再统一触发下载
     var results = await Promise.all(list.map(function (n) {
-      return s3.presignedGetUrl(n).then(function (url) { return { name: n, url: url }; })
+      return cachedPresign(n).then(function (url) { return { name: n, url: url }; })
         .catch(function () { return { name: n, url: null }; });
     }));
     results.forEach(function (r, i) {
@@ -2748,7 +2791,7 @@
   /** 生成并应用单个视频封面：seed 决定候选时间点起点（刷新封面时递增） */
   function genVideoThumb(key, name, img, seed) {
     if (!s3) return Promise.resolve();
-    return s3.presignedGetUrl(name, { noDisposition: true }).then(function (url) {
+    return cachedPresign(name, { noDisposition: true }).then(function (url) {
       return captureVideoFrame(url, seed);
     }).then(function (r) {
       if (!img.isConnected) return;
@@ -2806,7 +2849,7 @@
     var imgs = root.querySelectorAll('img[data-presign]');
     Array.prototype.forEach.call(imgs, function (img) {
       var name = img.getAttribute('data-presign');
-      s3.presignedGetUrl(name, { noDisposition: true }).then(function (url) {
+      cachedPresign(name, { noDisposition: true }).then(function (url) {
         if (img.isConnected) img.src = url;
       }).catch(function () {
         if (img.isConnected) img.style.display = 'none'; // 签名失败：隐藏露出底色
