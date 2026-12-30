@@ -426,29 +426,6 @@
         resetUsage();
         usage.reading = true; // 容量条先显示「读取容量记录…」，记录到达（或判定无记录）后切换
         renderUsageText();
-        // 先用本机 IDB 里的上次容量记录秒显，网络校验随后覆盖（R2 记录读不到时仍可先看到上次数字）
-        idbGet(config.id + '|_usage').then(function (local) {
-          if (!activeConfig || activeConfig.id !== config.id) return;
-          if (!local || !(Number(local.time) > Date.now() - 7 * 24 * 60 * 60 * 1000)) return;
-          if (!isFinite(local.totalBytes) || local.totalBytes < 0) return;
-          if (usage.scanId === config.id) return; // 全量扫描已接管，不覆盖扫描进度
-          if (usage.id === config.id && usage.scannedAt) return; // 网络记录/扫描已先到
-          usage.idbSeed = true;
-          usage.id = config.id;
-          usage.objectBytes = local.totalBytes;
-          usage.partBytes = 0;
-          usage.bytes = local.totalBytes;
-          usage.objectCount = Number(local.objectCount) || 0;
-          usage.uploads = 0;
-          usage.scannedAt = Number(local.updatedAt) || Date.now();
-          usage.progressCount = null;
-          usage.reading = false;
-          usageCache[config.id] = {
-            objectBytes: usage.objectBytes, partBytes: usage.partBytes, bytes: usage.bytes,
-            objectCount: usage.objectCount, uploads: 0, scannedAt: usage.scannedAt
-          };
-          renderUsageText();
-        });
         // 本会话无数字：读 R2 上的持久容量记录。命中则立即秒显（免全量扫描），
         // 未命中（新桶/记录丢失或损坏）才回退到全量扫描——扫完会写回建立记录
         readUsageRecord().then(function (rec) {
@@ -457,16 +434,14 @@
             // 无记录：自动全量扫描建立基线并写回（自愈路径，仅首次/记录丢失时发生）
             usage.reading = false;
             renderUsageText();
-            if (usage.idbSeed || !(usage.id === config.id && usage.scannedAt)) scanUsage();
+            if (!(usage.id === config.id && usage.scannedAt)) scanUsage();
             return;
           }
-          if (usage.scanId === config.id) return; // 全量扫描已接管，不覆盖扫描进度
-          if (usage.id === config.id && usage.scannedAt && !usage.idbSeed) { // 期间已有可信数字（手动扫描接管）
+          if (usage.id === config.id && usage.scannedAt) { // 期间已有可信数字（手动扫描接管）
             usage.reading = false;
             renderUsageText();
             return;
           }
-          usage.idbSeed = false;
           usage.id = config.id;
           usage.objectBytes = rec.totalBytes;
           usage.partBytes = 0; // 记录不区分分片占用，扫描校准后恢复精确值
@@ -476,7 +451,6 @@
           usage.scannedAt = rec.updatedAt || Date.now();
           usage.progressCount = null;
           usage.reading = false;
-          cacheUsageLocal(config.id, rec.totalBytes, rec.objectCount, usage.scannedAt);
           usageCache[config.id] = {
             objectBytes: usage.objectBytes, partBytes: usage.partBytes, bytes: usage.bytes,
             objectCount: usage.objectCount, uploads: 0, scannedAt: usage.scannedAt
@@ -871,8 +845,7 @@
     scanId: null,    // 进行中的扫描所属配置
     scanSource: null, // 进行中扫描的来源：'manual'（手动点容量条）/ 'auto'（自愈/校准）——文案区分用
     reading: false,  // 正在读取 _meta/usage.json 持久记录（进站/切桶秒显前的过渡状态）
-    progressCount: null, // 进行中扫描的已列举对象数（实时进度显示用；非扫描期为 null）
-    idbSeed: false   // 当前数字只是本机 IDB 预显示，等待网络记录/扫描校准
+    progressCount: null // 进行中扫描的已列举对象数（实时进度显示用；非扫描期为 null）
   };
 
   /** 本会话按配置缓存的扫描快照（config.id -> usage 数据字段快照）。
@@ -939,21 +912,9 @@
     return null;
   }
 
-  /** 把容量记录同时写入本机 IndexedDB：下次打开页面先秒显上次数字，再后台校验 R2 记录 */
-  function cacheUsageLocal(configId, totalBytes, objectCount, updatedAt) {
-    if (!configId) return;
-    idbPut(configId + '|_usage', {
-      totalBytes: Math.max(0, Math.round(Number(totalBytes) || 0)),
-      objectCount: Math.max(0, Math.round(Number(objectCount) || 0)),
-      updatedAt: Number(updatedAt) || Date.now(),
-      time: Date.now()
-    });
-  }
-
   /** 写回容量记录（宽松最后写胜出；失败静默——记录只是加速器，写失败不影响任何功能） */
   function writeUsageRecord(totalBytes, objectCount) {
     var rec = { v: 1, totalBytes: Math.max(0, Math.round(totalBytes)), objectCount: Math.max(0, Math.round(objectCount)), updatedAt: Date.now() };
-    if (activeConfig) cacheUsageLocal(activeConfig.id, rec.totalBytes, rec.objectCount, rec.updatedAt);
     try {
       var body = new Blob([JSON.stringify(rec)], { type: 'application/json' });
       s3.put(META_KEY, body).catch(function () { /* ignore */ });
@@ -996,7 +957,6 @@
     usage.progressCount = null;
     usage.scanSource = null;
     usage.reading = false;
-    usage.idbSeed = false;
   }
 
   /** 当前内存里的用量是否属于当前配置且已完成过一次扫描（唯一可采信的条件） */
@@ -1056,7 +1016,6 @@
     usage.scanId = id;
     usage.scanSource = (source === 'manual') ? 'manual' : 'auto';
     usage.progressCount = null;
-    usage.idbSeed = false; // 扫描开始即接管，旧的本机预显示不再代表当前状态
     renderUsageText(); // 立即渲染「统计中…」
     var task = withRetry(function () {
       return s3.usageStats({
